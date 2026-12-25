@@ -159,7 +159,7 @@ gcloud run deploy calendar-sync `
     --cpu 1 `
     --timeout 60 `
     --min-instances 0 `
-    --max-instances 10 `
+    --max-instances 1 `
     --allow-unauthenticated `
     --service-account $SERVICE_ACCOUNT_EMAIL `
     --set-env-vars "SHEET_ID=$SHEET_ID,CALENDAR_ID=$CALENDAR_ID,BUCKET_NAME=$BUCKET_NAME"

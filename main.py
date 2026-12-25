@@ -1,4 +1,4 @@
-# main.py - Complete Production-Ready Calendar Sync Solution v4.0 - Handles Recurring Events
+# main.py - Complete Production-Ready Calendar Sync Solution v4.1 - Handles Recurring Events
 import os
 import sqlite3
 import hashlib
@@ -6,15 +6,22 @@ import json
 from datetime import datetime, timedelta
 from flask import Flask, request, jsonify
 from googleapiclient.discovery import build
+from googleapiclient.errors import HttpError
 from google.oauth2 import service_account
 from google.cloud import storage
+from google.cloud.storage.retry import DEFAULT_RETRY
 import time
 import logging
 import tempfile
 import re
-from typing import Dict, List, Tuple, Optional, Any
+import threading
+import uuid
+from collections import Counter
+from functools import wraps
+from typing import Dict, List, Set, Tuple, Optional, Any
 from dataclasses import dataclass, asdict, field
 from enum import Enum
+from zoneinfo import ZoneInfo
 import traceback
 
 # Configure detailed logging
@@ -42,7 +49,17 @@ class Config:
     TIMEZONE = 'Africa/Cairo'
     MAX_RETRIES = 3
     RETRY_DELAY = 1.0
+    LOCK_TIMEOUT = 50  # Seconds. With --timeout 60, Cloud Run stops waiting for an answer after 60
     
+def local_now() -> datetime:
+    """The time now in Config.TIMEZONE, without an offset, like the times in the sheet"""
+    return datetime.now(ZoneInfo(Config.TIMEZONE)).replace(tzinfo=None)
+
+def to_local(google_time: str) -> datetime:
+    """Google's times have an offset (10:00:00+02:00), the ones in the sheet have none (10:00:00)"""
+    moment = datetime.fromisoformat(google_time.replace('Z', '+00:00'))
+    return moment.astimezone(ZoneInfo(Config.TIMEZONE)).replace(tzinfo=None) if moment.tzinfo else moment
+
 class EventType(Enum):
     DEFAULT = '1'
     FOCUS_TIME = '2'
@@ -147,6 +164,16 @@ class CalendarEvent:
                 
         return event
     
+    def to_google_changes(self) -> Dict:
+        """The changes for an event that exists: everything the sheet knows. Google keeps the rest, such
+        as a place, guests or reminders that somebody added in the calendar."""
+        event = self.to_google_event()
+        event.setdefault('description', None)  # None clears a field
+        event.setdefault('colorId', None)
+        for side in ('start', 'end'):
+            event[side]['date'] = None  # Set if somebody made it an all-day event
+        return event
+    
     def content_hash(self) -> str:
         """Generate hash based on event content for duplicate detection"""
         # Use name + start + end for unique identification
@@ -229,6 +256,100 @@ class DateTimeParser:
         
         return ParsedDateTime(None, False, f"Could not parse date: {original}", original)
 
+def find_moved_rows(before: List[CalendarEvent], sheet_events: List[CalendarEvent],
+                    unsettled_ids: Set[str]) -> Tuple[Dict[str, str], Set[str]]:
+    """Compare the rows at the last sync with the rows now, and find the ones with a new start time.
+    
+    The start time is part of the unique ID, so a row that moved looks like a time that left the
+    sheet plus a new time with the same Event ID. A recurring event looks the same when the sheet
+    goes on to the next days or weeks: an earlier time leaves, the next one arrives, and the earlier
+    event must stay in the calendar, even if it is still to come.
+    
+    The order in time tells the two apart (the rows need not be sorted). A sheet that goes on loses
+    times at one end and gets new ones at the other, so a time that leaves or arrives in between was
+    edited by somebody. When it is not clear, the row does not count as moved: one event too many is
+    better than a missing one.
+    
+    Returns the moved rows as {new unique ID: old unique ID}, and the unique IDs to look at again at
+    the next sync, because somebody is still editing their rows (the unsettled Event IDs).
+    """
+    now = local_now()
+    ids_before = {event.unique_id for event in before}
+    ids_now = {event.unique_id for event in sheet_events}
+    gone = [event for event in before if event.unique_id not in ids_now]
+    arrived = [event for event in sheet_events if event.unique_id not in ids_before]
+    if not gone:
+        return {}, set()
+    same_id = [(old, new) for old in gone for new in arrived if old.sheet_id == new.sheet_id]
+    
+    def times_at_an_end(events: List[CalendarEvent], other_sheet: List[CalendarEvent]) -> Dict[str, str]:
+        """The times before the first or after the last one in the other sheet. The first one counts until
+        it ends, because an event of several days is still in the sheet when the day it started has left"""
+        first = min(event.end_time for event in other_sheet)
+        last = max(event.start_time for event in other_sheet)
+        return {event.unique_id: 'first' if event.start_time < first else 'last'
+                for event in events if not first <= event.start_time <= last}
+    
+    at_an_end = {**times_at_an_end(gone, sheet_events), **times_at_an_end(arrived, before)}
+    several_times = {sheet_id for events in (before, sheet_events)
+                     for sheet_id, count in Counter(event.sheet_id for event in events).items() if count > 1}
+    
+    def from_end_to_end(old: CalendarEvent, new: CalendarEvent) -> bool:
+        return {at_an_end.get(old.unique_id), at_an_end.get(new.unique_id)} == {'first', 'last'}
+    
+    def is_next_time(old: CalendarEvent, new: CalendarEvent) -> bool:
+        """The same time some weeks later, or on the same day of a later month"""
+        days = (new.start_time.date() - old.start_time.date()).days
+        return (days > 0 and old.start_time.time() == new.start_time.time()
+                and (days % 7 == 0 or old.start_time.day == new.start_time.day))
+    
+    # Some rows can stay in the sheet around others that get the dates of next week. It shows when a time
+    # that is over has been replaced by its next time in between. Then a recurring event only moves
+    # within its day.
+    went_on_in_between = any(old.start_time <= now and is_next_time(old, new) and not from_end_to_end(old, new)
+                             for old, new in same_id)
+    
+    def was_edited(old: CalendarEvent, new: CalendarEvent) -> bool:
+        if old.start_time.date() == new.start_time.date():
+            # Only an event with several times a day can go on to its next time on the same day
+            return old.start_time > now or old.sheet_id not in several_times or not from_end_to_end(old, new)
+        if old.start_time <= now or from_end_to_end(old, new):
+            return False  # It took place, or it is not clear yet, see below
+        return not (went_on_in_between and (is_next_time(old, new) or old.sheet_id in several_times))
+    
+    # Pair the times that are closest to each other first
+    pairs = sorted((abs(new.start_time - old.start_time), new.unique_id, old.unique_id)
+                   for old, new in same_id if was_edited(old, new))
+    moved, used = {}, set()
+    for _, new_id, old_id in pairs:
+        if new_id not in moved and old_id not in used:
+            moved[new_id] = old_id
+            used.add(old_id)
+    
+    if went_on_in_between:
+        return moved, set()
+    
+    # What is left at the two ends: did rows move from one end to the other, or did the sheet go on?
+    # They moved if the same rows left and came, and none of them can be a recurring event. A sheet that
+    # starts tomorrow loses all times of today at once, so none may be so close, except the only row.
+    left = {event.sheet_id: event for event in gone if event.unique_id in at_an_end
+            and event.unique_id not in used and event.sheet_id not in unsettled_ids}
+    came = {event.sheet_id: event for event in arrived if event.unique_id in at_an_end
+            and event.unique_id not in moved}
+    earliest = now if len(sheet_events) == 1 else now + timedelta(days=1)
+    rows_changed_ends = (
+        left.keys() == came.keys() and not several_times & left.keys()
+        and all(old.start_time > earliest and not is_next_time(old, came[sheet_id])
+                for sheet_id, old in left.items())
+    )
+    if rows_changed_ends:
+        moved.update({came[sheet_id].unique_id: old.unique_id for sheet_id, old in left.items()})
+    
+    waiting = {event.unique_id for event in gone
+               if event.sheet_id in unsettled_ids and event.start_time.date() >= now.date()
+               and (rows_changed_ends or event.unique_id not in at_an_end)}
+    return moved, waiting
+
 class CalendarSyncService:
     """Main service class for calendar synchronization"""
     
@@ -251,14 +372,11 @@ class CalendarSyncService:
             self.sheets_service = None
             self.calendar_service = None
             
-        try:
-            self.storage_client = storage.Client()
-            self.bucket = self.storage_client.bucket(self.bucket_name)
-            logger.info(f"Storage bucket {self.bucket_name} initialized")
-        except Exception as e:
-            logger.warning(f"Could not initialize storage: {e}")
-            self.storage_client = None
-            self.bucket = None
+        # An error with the storage stops the request, here and below: going on with an empty database
+        # would overwrite the good one, which knows the event of every row
+        self.storage_client = storage.Client()
+        self.bucket = self.storage_client.bucket(self.bucket_name)
+        logger.info(f"Storage bucket {self.bucket_name} initialized")
     
     def _init_database(self):
         """Initialize SQLite database with proper schema"""
@@ -266,14 +384,10 @@ class CalendarSyncService:
         self.db_path = os.path.join(self.temp_dir, DB_FILE)
         
         # Download existing database from GCS if available
-        if self.bucket:
-            try:
-                blob = self.bucket.blob(DB_FILE)
-                if blob.exists():
-                    logger.info("Downloading existing database from GCS")
-                    blob.download_to_filename(self.db_path)
-            except Exception as e:
-                logger.warning(f"Could not download database: {e}")
+        blob = self.bucket.blob(DB_FILE)
+        if blob.exists():
+            logger.info("Downloading existing database from GCS")
+            blob.download_to_filename(self.db_path)
         
         self.conn = sqlite3.connect(self.db_path)
         self.cursor = self.conn.cursor()
@@ -310,6 +424,11 @@ class CalendarSyncService:
             CREATE INDEX IF NOT EXISTS idx_calendar_id ON synced_events(calendar_event_id);
             CREATE INDEX IF NOT EXISTS idx_event_hash ON synced_events(event_hash);
             CREATE INDEX IF NOT EXISTS idx_event_name ON synced_events(event_name);
+            
+            -- The unique IDs in the sheet at the last sync, to see which rows moved since
+            CREATE TABLE IF NOT EXISTS last_sheet (
+                unique_event_id TEXT PRIMARY KEY
+            );
             
             -- Sync history
             CREATE TABLE IF NOT EXISTS sync_log (
@@ -361,15 +480,12 @@ class CalendarSyncService:
         ''')
     
     def save_database(self):
-        """Save database to Google Cloud Storage"""
-        if self.bucket:
-            try:
-                self.conn.commit()
-                blob = self.bucket.blob(DB_FILE)
-                blob.upload_from_filename(self.db_path)
-                logger.info("Database saved to GCS")
-            except Exception as e:
-                logger.error(f"Failed to save database to GCS: {e}")
+        """Save database to Google Cloud Storage. An error is raised: a sync that was not saved is not
+        a success, because the next one does not know what it did"""
+        self.conn.commit()
+        blob = self.bucket.blob(DB_FILE)
+        blob.upload_from_filename(self.db_path, retry=DEFAULT_RETRY)
+        logger.info("Database saved to GCS")
     
     def read_sheet_events(self) -> Tuple[List[CalendarEvent], List[Dict], Dict[str, int]]:
         """Read and parse events from Google Sheet with validation and duplicate detection"""
@@ -433,6 +549,7 @@ class CalendarSyncService:
                     
                     invalid_events.append({
                         'row': row_num,
+                        'event_id': str(event_id),
                         'name': event_data.get('Event Name', 'Unknown'),
                         'error': '; '.join(error_msg),
                         'start': event_data.get('Start Date/Time', ''),
@@ -459,6 +576,7 @@ class CalendarSyncService:
                 else:
                     invalid_events.append({
                         'row': row_num,
+                        'event_id': event.sheet_id,
                         'name': event.name,
                         'error': '; '.join(event.validation_errors)
                     })
@@ -496,66 +614,80 @@ class CalendarSyncService:
             logger.error(traceback.format_exc())
             return [], [], {}
     
-    def get_existing_calendar_events(self, time_min: datetime, time_max: datetime) -> Dict[str, Dict]:
-        """Fetch existing events from calendar"""
+    def get_existing_calendar_events(self, time_min: datetime, time_max: datetime) -> Dict[str, List[Dict]]:
+        """Fetch existing events from calendar, by content key (see CalendarEvent.content_key).
+        
+        An error stops the sync. Going on without this list could create every event again.
+        """
+        all_events = {}
+        page_token = None
+        
+        while True:
+            events_result = self.calendar_service.events().list(
+                calendarId=self.calendar_id,
+                timeMin=time_min.isoformat() + 'Z',
+                timeMax=time_max.isoformat() + 'Z',
+                singleEvents=True,
+                orderBy='startTime',
+                pageToken=page_token,
+                maxResults=250
+            ).execute()
+            
+            for event in events_result.get('items', []):
+                if event.get('status') == 'cancelled':
+                    continue
+                
+                summary = event.get('summary', '').strip().lower()
+                start = event.get('start', {}).get('dateTime', '')
+                
+                if summary and start:
+                    all_events.setdefault(f"{summary}|{to_local(start).isoformat()}", []).append(event)
+            
+            page_token = events_result.get('nextPageToken')
+            if not page_token:
+                break
+        
+        logger.info(f"Found {sum(map(len, all_events.values()))} existing events in calendar")
+        return all_events
+    
+    def get_calendar_event(self, calendar_event_id: str) -> Optional[Dict]:
+        """Get one event, or None if it was deleted from the calendar.
+        
+        Any other error is raised: when Google is busy, the event is still there.
+        """
         try:
-            all_events = {}
-            page_token = None
-            
-            while True:
-                events_result = self.calendar_service.events().list(
-                    calendarId=self.calendar_id,
-                    timeMin=time_min.isoformat() + 'Z',
-                    timeMax=time_max.isoformat() + 'Z',
-                    singleEvents=True,
-                    orderBy='startTime',
-                    pageToken=page_token,
-                    maxResults=250
-                ).execute()
-                
-                events = events_result.get('items', [])
-                
-                for event in events:
-                    if event.get('status') == 'cancelled':
-                        continue
-                    
-                    # Create content key for matching
-                    summary = event.get('summary', '').strip().lower()
-                    start = event.get('start', {}).get('dateTime', '')
-                    
-                    if summary and start:
-                        # Parse the start time to normalize it
-                        try:
-                            start_dt = datetime.fromisoformat(start.replace('Z', '+00:00'))
-                            content_key = f"{summary}|{start_dt.isoformat()}"
-                            all_events[content_key] = event
-                        except:
-                            content_key = f"{summary}|{start}"
-                            all_events[content_key] = event
-                
-                page_token = events_result.get('nextPageToken')
-                if not page_token:
-                    break
-            
-            logger.info(f"Found {len(all_events)} existing events in calendar")
-            return all_events
-            
-        except Exception as e:
-            logger.error(f"Failed to fetch calendar events: {e}")
-            return {}
+            cal_event = self.calendar_service.events().get(
+                calendarId=self.calendar_id,
+                eventId=calendar_event_id
+            ).execute()
+        except HttpError as e:
+            if e.resp.status in (404, 410):
+                return None
+            raise
+        
+        # Google still returns a deleted event, as cancelled
+        return None if cal_event.get('status') == 'cancelled' else cal_event
     
     def create_event_with_retry(self, event: CalendarEvent, max_retries: int = 3) -> Optional[str]:
         """Create calendar event with retry logic"""
+        # The same ID for every attempt: if Google created the event but the answer got lost,
+        # the next attempt finds it (409) instead of adding another one
+        body = event.to_google_event()
+        body['id'] = uuid.uuid4().hex
+        
         for attempt in range(max_retries):
             try:
                 result = self.calendar_service.events().insert(
                     calendarId=self.calendar_id,
-                    body=event.to_google_event()
+                    body=body
                 ).execute()
                 
                 return result['id']
                 
             except Exception as e:
+                if attempt > 0 and isinstance(e, HttpError) and e.resp.status == 409:
+                    return body['id']
+                
                 error_msg = str(e)
                 logger.warning(f"Attempt {attempt + 1} failed for '{event.name}' at {event.start_time}: {error_msg}")
                 
@@ -566,6 +698,16 @@ class CalendarSyncService:
                     raise
         
         return None
+    
+    def rows_at_last_sync(self) -> List[CalendarEvent]:
+        """The rows that have an event and were in the sheet at the last sync"""
+        self.cursor.execute('''
+            SELECT sheet_event_id, event_name, start_time, end_time
+            FROM synced_events
+            WHERE unique_event_id IN (SELECT unique_event_id FROM last_sheet)
+        ''')
+        return [CalendarEvent(sheet_id, name, datetime.fromisoformat(start), datetime.fromisoformat(end))
+                for sheet_id, name, start, end in self.cursor.fetchall()]
     
     def sync_events(self, trigger_source: str = 'manual') -> Dict:
         """Main sync logic with comprehensive error handling and duplicate support"""
@@ -593,8 +735,29 @@ class CalendarSyncService:
         # Get existing calendar events
         existing_calendar_events = self.get_existing_calendar_events(time_min, time_max)
         
+        # The calendar event of each row that the database knows
+        self.cursor.execute('SELECT unique_event_id, calendar_event_id FROM synced_events')
+        records = dict(self.cursor.fetchall())
+        
+        # Rows that have an event which the database does not know, because the last sync was stopped
+        # before it could save. They were in the sheet already then, so they did not move now.
+        known = set(records.values())
+        not_saved = [event for event in sheet_events
+                     if any(e['id'] not in known for e in existing_calendar_events.get(event.content_key(), []))]
+        
+        # Find the rows with a new start time, to move their events. Somebody is still editing a row
+        # that can't be read, or two rows that have the same Event ID and start.
+        rows_per_id = Counter(event.unique_id for event in sheet_events)
+        unsettled_ids = ({invalid['event_id'] for invalid in invalid_events if 'event_id' in invalid}
+                         | {event.sheet_id for event in sheet_events if rows_per_id[event.unique_id] > 1})
+        moved_rows, waiting = find_moved_rows(self.rows_at_last_sync() + not_saved, sheet_events, unsettled_ids)
+        
+        # Calendar events that belong to a row already
+        with_a_row = {event.unique_id for event in sheet_events} | set(moved_rows.values())
+        taken = {cal_id for unique_id, cal_id in records.items() if unique_id in with_a_row}
+        
         # Statistics
-        created = updated = skipped = errors = 0
+        created = updated = moved = skipped = errors = 0
         failed_events = []
         processed_count = 0
         duplicate_count = sum(1 for v in duplicate_tracking.values() if v > 1)
@@ -612,76 +775,90 @@ class CalendarSyncService:
                 content_hash = event.content_hash()
                 content_key = event.content_key()
                 
-                # Use unique_id instead of sheet_id for database operations
-                self.cursor.execute('''
-                    SELECT calendar_event_id, event_hash, event_name
-                    FROM synced_events 
-                    WHERE unique_event_id = ?
-                ''', (event.unique_id,))
-                
-                db_record = self.cursor.fetchone()
-                
-                if db_record:
-                    cal_id, stored_hash, stored_name = db_record
+                # Use unique_id instead of sheet_id for database operations.
+                # A row that moved is still known by the unique ID with its old start time.
+                cal_event = None
+                for known_id in (event.unique_id, moved_rows.get(event.unique_id)):
+                    self.cursor.execute('''
+                        SELECT calendar_event_id, event_hash, event_name
+                        FROM synced_events 
+                        WHERE unique_event_id = ?
+                    ''', (known_id,))
                     
-                    # Verify event exists in calendar
-                    try:
-                        cal_event = self.calendar_service.events().get(
-                            calendarId=self.calendar_id,
-                            eventId=cal_id
-                        ).execute()
+                    db_record = self.cursor.fetchone()
+                    
+                    if db_record:
+                        cal_id, stored_hash, stored_name = db_record
                         
-                        if cal_event.get('status') != 'cancelled':
-                            # Event exists, check if needs update
-                            if stored_hash == content_hash:
-                                skipped += 1
-                                logger.debug(f"Skipped unchanged: {event.name} at {event.start_time}")
-                            else:
-                                # Update event
-                                self.calendar_service.events().update(
-                                    calendarId=self.calendar_id,
-                                    eventId=cal_id,
-                                    body=event.to_google_event()
-                                ).execute()
-                                
-                                # Update database
-                                self.cursor.execute('''
-                                    UPDATE synced_events 
-                                    SET event_hash = ?, event_name = ?, 
-                                        start_time = ?, end_time = ?, 
-                                        last_synced = CURRENT_TIMESTAMP
-                                    WHERE unique_event_id = ?
-                                ''', (content_hash, event.name, 
-                                     event.start_time.isoformat(), 
-                                     event.end_time.isoformat(), event.unique_id))
-                                
-                                updated += 1
-                                logger.info(f"Updated: {event.name} at {event.start_time}")
-                            continue
-                            
-                    except Exception as e:
-                        # Event doesn't exist in calendar, remove from DB
-                        logger.info(f"Event '{stored_name}' not in calendar, will recreate")
+                        # Verify event exists in calendar
+                        cal_event = self.get_calendar_event(cal_id)
+                        if cal_event:
+                            break
+                        
+                        # Event was deleted from calendar, remove from DB
+                        logger.info(f"Event '{stored_name}' not in calendar")
                         self.cursor.execute('''
                             DELETE FROM synced_events WHERE unique_event_id = ?
-                        ''', (event.unique_id,))
+                        ''', (known_id,))
                 
-                # Check if similar event already exists in calendar
-                if content_key in existing_calendar_events:
-                    existing = existing_calendar_events[content_key]
+                if not cal_event:
+                    # Check if similar event already exists in calendar, without a row of its own
+                    cal_event = next((e for e in existing_calendar_events.get(content_key, [])
+                                      if e['id'] not in taken), None)
+                    if cal_event:
+                        # Link to existing event
+                        known_id, cal_id = event.unique_id, cal_event['id']
+                        same_end = to_local(cal_event['end']['dateTime']) == event.end_time
+                        stored_hash = content_hash if same_end else ''
+                        self.cursor.execute('''
+                            INSERT OR REPLACE INTO synced_events 
+                            (sheet_event_id, unique_event_id, calendar_event_id, event_hash, 
+                             event_name, start_time, end_time)
+                            VALUES (?, ?, ?, ?, ?, ?, ?)
+                        ''', (event.sheet_id, event.unique_id, cal_id, stored_hash,
+                              event.name, event.start_time.isoformat(), 
+                              event.end_time.isoformat()))
+                        
+                        taken.add(cal_id)
+                        logger.info(f"Linked to existing: {event.name} at {event.start_time}")
+                
+                if cal_event:
+                    # Event exists, check if needs update
+                    if stored_hash == content_hash:
+                        skipped += 1
+                        logger.debug(f"Skipped unchanged: {event.name} at {event.start_time}")
+                        continue
                     
-                    # Link to existing event
+                    # Without a hash the next sync writes the event again, in case it changes in the
+                    # calendar but the answer gets lost
                     self.cursor.execute('''
-                        INSERT OR REPLACE INTO synced_events 
-                        (sheet_event_id, unique_event_id, calendar_event_id, event_hash, 
-                         event_name, start_time, end_time)
-                        VALUES (?, ?, ?, ?, ?, ?, ?)
-                    ''', (event.sheet_id, event.unique_id, existing['id'], content_hash,
-                          event.name, event.start_time.isoformat(), 
-                          event.end_time.isoformat()))
+                        UPDATE synced_events SET event_hash = '' WHERE unique_event_id = ?
+                    ''', (known_id,))
                     
-                    skipped += 1
-                    logger.info(f"Linked to existing: {event.name} at {event.start_time}")
+                    # Update event
+                    self.calendar_service.events().patch(
+                        calendarId=self.calendar_id,
+                        eventId=cal_id,
+                        body=event.to_google_changes()
+                    ).execute()
+                    
+                    # Update database
+                    self.cursor.execute('''
+                        UPDATE synced_events 
+                        SET unique_event_id = ?, event_hash = ?, event_name = ?, 
+                            start_time = ?, end_time = ?, 
+                            last_synced = CURRENT_TIMESTAMP
+                        WHERE unique_event_id = ?
+                    ''', (event.unique_id, content_hash, event.name, 
+                         event.start_time.isoformat(), 
+                         event.end_time.isoformat(), known_id))
+                    
+                    updated += 1
+                    if known_id != event.unique_id:
+                        moved += 1
+                        logger.info(f"Moved: {event.name} to {event.start_time}")
+                    else:
+                        logger.info(f"Updated: {event.name} at {event.start_time}")
                     continue
                 
                 # Create new event
@@ -708,6 +885,8 @@ class CalendarSyncService:
                 
             except Exception as e:
                 errors += 1
+                if event.unique_id in moved_rows:
+                    waiting.add(moved_rows[event.unique_id])
                 error_msg = str(e)
                 logger.error(f"Failed to sync row {event.row_number} '{event.name}' at {event.start_time}: {error_msg}")
                 
@@ -725,9 +904,13 @@ class CalendarSyncService:
                     VALUES (?, ?, ?, ?, ?)
                 ''', (event.sheet_id, event.unique_id, event.name, error_msg, event.row_number))
         
+        # Remember which times are in the sheet now, to see at the next sync which rows moved
+        self.cursor.execute('DELETE FROM last_sheet')
+        self.cursor.executemany('INSERT INTO last_sheet (unique_event_id) VALUES (?)',
+                                [(unique_id,) for unique_id in waiting | {event.unique_id for event in sheet_events}])
+        
         # Final commit
         self.conn.commit()
-        self.save_database()
         
         # Calculate duration
         duration = time.time() - start_time
@@ -750,6 +933,7 @@ class CalendarSyncService:
             'status': 'success' if errors == 0 else 'partial',
             'created': created,
             'updated': updated,
+            'moved': moved,
             'skipped': skipped,
             'errors': errors,
             'total_processed': len(sheet_events),
@@ -851,6 +1035,7 @@ class CalendarSyncService:
                 # Drop and recreate all tables
                 logger.info("Force reset: dropping all tables")
                 self.cursor.execute('DROP TABLE IF EXISTS synced_events')
+                self.cursor.execute('DROP TABLE IF EXISTS last_sheet')
                 self.cursor.execute('DROP TABLE IF EXISTS failed_events')
                 self.cursor.execute('DROP TABLE IF EXISTS sync_log')
                 self.cursor.execute('DROP TABLE IF EXISTS validation_errors')
@@ -861,6 +1046,7 @@ class CalendarSyncService:
             else:
                 # Just clear data
                 self.cursor.execute('DELETE FROM synced_events')
+                self.cursor.execute('DELETE FROM last_sheet')
                 self.cursor.execute('DELETE FROM failed_events')
                 self.cursor.execute('DELETE FROM sync_log')
                 self.cursor.execute('DELETE FROM validation_errors')
@@ -1025,26 +1211,42 @@ class CalendarSyncService:
         if hasattr(self, 'conn'):
             self.conn.close()
 
+database_lock = threading.Lock()
+
+def one_at_a_time(route):
+    """Let requests wait for each other: they share one database file, and two syncs at
+    the same moment would both create the same events"""
+    @wraps(route)
+    def waiting(*args, **kwargs):
+        if not database_lock.acquire(timeout=Config.LOCK_TIMEOUT):
+            return jsonify({'status': 'busy', 'error': 'Another request is still running'}), 503
+        try:
+            return route(*args, **kwargs)
+        finally:
+            database_lock.release()
+    return waiting
+
 # Flask Routes
 @app.route('/')
 def health_check():
     """Health check endpoint"""
     return jsonify({
         'status': 'healthy',
-        'service': 'Calendar Sync Service v4.0',
+        'service': 'Calendar Sync Service v4.1',
         'sheet_id': SHEET_ID,
         'calendar_id': CALENDAR_ID,
         'bucket': BUCKET_NAME
     })
 
 @app.route('/sync', methods=['POST', 'GET'])
+@one_at_a_time
 def sync_calendar():
     """Trigger calendar sync"""
+    service = None
     try:
         trigger_source = request.args.get('source', 'manual')
         service = CalendarSyncService()
         result = service.sync_events(trigger_source)
-        service.cleanup()
         return jsonify(result), 200
     except Exception as e:
         logger.error(f"Sync endpoint error: {e}")
@@ -1053,8 +1255,14 @@ def sync_calendar():
             'status': 'error',
             'error': str(e)
         }), 500
+    finally:
+        # Also after an error: a connection that stays open leaves a journal file,
+        # which would damage the database that the next sync downloads
+        if service:
+            service.cleanup()
 
 @app.route('/delete-range', methods=['POST'])
+@one_at_a_time
 def delete_range():
     """Delete events within date range"""
     try:
@@ -1074,10 +1282,11 @@ def delete_range():
         }), 500
 
 @app.route('/reset', methods=['POST'])
+@one_at_a_time
 def reset_sync():
     """Reset all sync data"""
     try:
-        data = request.get_json() or {}
+        data = request.get_json(silent=True) or {}
         force = data.get('force', False)
         
         service = CalendarSyncService()
@@ -1092,6 +1301,7 @@ def reset_sync():
         }), 500
 
 @app.route('/stats', methods=['GET'])
+@one_at_a_time
 def get_stats():
     """Get sync statistics"""
     try:
@@ -1107,6 +1317,7 @@ def get_stats():
         }), 500
 
 @app.route('/verify', methods=['GET'])
+@one_at_a_time
 def verify_sync():
     """Verify sync status"""
     try:
@@ -1122,6 +1333,7 @@ def verify_sync():
         }), 500
 
 @app.route('/validation-errors', methods=['GET'])
+@one_at_a_time
 def get_validation_errors():
     """Get validation errors from last sync"""
     try:
@@ -1154,6 +1366,7 @@ def get_validation_errors():
         return jsonify({'error': str(e)}), 500
 
 @app.route('/duplicates', methods=['GET'])
+@one_at_a_time
 def get_duplicate_events():
     """Get duplicate Event IDs report"""
     try:

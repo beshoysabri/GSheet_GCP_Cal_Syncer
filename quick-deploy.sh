@@ -176,16 +176,15 @@ for role in \
         --quiet
 done
 
+# Check that main.py is here
+if [ ! -f main.py ]; then
+    echo -e "${RED}❌ main.py not found in the current directory!${NC}"
+    echo "Please ensure main.py is in: $(pwd)"
+    exit 1
+fi
+
 # Create application files
 echo -e "${BLUE}📄 Creating application files...${NC}"
-
-# Create main.py (using the previously provided code)
-cat > main.py << 'PYTHON_EOF'
-# [Insert the complete main.py code from the previous artifact here]
-# This is a placeholder - use the actual main.py code from above
-import os
-# ... (complete main.py code)
-PYTHON_EOF
 
 # Create requirements.txt
 cat > requirements.txt << 'EOF'
@@ -230,7 +229,7 @@ gcloud run deploy calendar-sync \
     --cpu 1 \
     --timeout 60 \
     --min-instances 0 \
-    --max-instances 10 \
+    --max-instances 1 \
     --allow-unauthenticated \
     --service-account ${SERVICE_ACCOUNT_EMAIL} \
     --set-env-vars "SHEET_ID=$SHEET_ID,CALENDAR_ID=$CALENDAR_ID,BUCKET_NAME=$BUCKET_NAME" \

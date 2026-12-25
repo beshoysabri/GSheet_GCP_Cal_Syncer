@@ -1,4 +1,4 @@
-# Google Sheets to Calendar Sync Service v4.0
+# Google Sheets to Calendar Sync Service v4.1
 
 A production-ready service that synchronizes events from Google Sheets to Google Calendar, deployed on Google Cloud Run with automatic scheduling.
 
@@ -19,14 +19,14 @@ A production-ready service that synchronizes events from Google Sheets to Google
 ## Overview
 
 This service automatically syncs calendar events from a Google Sheet to a Google Calendar, handling:
-- Duplicate prevention through content-based hashing
+- One event per row, also when the start time of a row changes
 - Recurring events and event series
 - Validation and error tracking
 - Incremental updates (only syncs changes)
 - Automatic scheduling via Cloud Scheduler
 
 ### Key Benefits
-- **Zero Duplicates**: Advanced duplicate detection prevents creating the same event multiple times
+- **One Event per Row**: A row keeps its event when its name, start or end changes
 - **Smart Updates**: Only syncs events that have changed
 - **Error Recovery**: Comprehensive error tracking and retry logic
 - **Cost-Effective**: Runs within Google Cloud free tier ($0/month for typical usage)
@@ -34,7 +34,7 @@ This service automatically syncs calendar events from a Google Sheet to a Google
 ## Features
 
 - ✅ **Smart Sync Logic**: Only creates/updates events that have changed
-- ✅ **Duplicate Prevention**: Content-based hashing ensures no duplicate events
+- ✅ **Duplicate Prevention**: The service remembers which event belongs to which row ([how](#how-a-row-keeps-its-event))
 - ✅ **Validation**: Comprehensive date/time validation with detailed error reporting
 - ✅ **Bulk Operations**: Delete events within date ranges for cleanup
 - ✅ **Statistics Dashboard**: Track sync history and performance
@@ -141,6 +141,11 @@ SERVICE_ACCOUNT_EMAIL="calendar-sync-sa@YOUR_PROJECT_ID.iam.gserviceaccount.com"
 
 ```bash
 gsutil mb -p YOUR_PROJECT_ID gs://YOUR_PROJECT_ID-calendar-sync
+
+# Let the service account read and write the database there
+gcloud projects add-iam-policy-binding YOUR_PROJECT_ID \
+  --member="serviceAccount:calendar-sync-sa@YOUR_PROJECT_ID.iam.gserviceaccount.com" \
+  --role="roles/storage.objectAdmin"
 ```
 
 ## Configuration
@@ -170,6 +175,28 @@ Your Google Sheet must have these columns in the `main_import` tab:
 | Event Type | Event category | Text | Focus Time |
 | Focus Time | Focus time flag | Yes/No | Yes |
 | Last Modified | Last update time | Timestamp | 2025-08-30 14:00:00 |
+
+- All times are in the time zone `TIMEZONE` in `main.py`, which is Africa/Cairo.
+- Default, Focus Time, Out of Office and Working Location have a fixed color. An empty Event Type counts as Default. `Color` is for every other type.
+
+### How a Row Keeps Its Event
+
+The service remembers which calendar event belongs to which row.
+
+| Change | In the calendar |
+|--------|-----------------|
+| A row gets another name, start or end | Its event changes too, and gets the description and color of the row. A place, guests or reminders that you added in the calendar stay |
+| Only the description, color or event type changes, or capital letters in the name | Nothing, until the name, start or end changes as well |
+| A row is removed from the sheet | Its event stays. But if another time with the same Event ID arrives at the same sync, it looks like a row that moved, and the event can move there |
+| An event is deleted in the calendar | It comes back at the next sync, as long as its row is in the sheet |
+
+The rows of a recurring event share one Event ID. A new start time can then mean that somebody moved the row, or that the sheet went on and now shows the next time of that event. The service compares the sheet with the last sync to tell the two apart:
+
+- **It moves the event** when a sync finds another start time for a row before the event begins. After that, only another time on the same day still moves it.
+- **It keeps the earlier event** when the sheet goes on to the next days, weeks or months.
+- **When it is not clear**, the earlier event stays and the new time gets its own event, because one event too many is better than a missing one. Delete the earlier one in the calendar if you don't need it. This can happen when the first event in the sheet becomes the last one or the other way round (by date, not by the order of the rows), or when a recurring event moves at the same sync in which other rows get their next date.
+
+**Let the sheet start today or earlier, and end after a number of days, not a number of events.** Then a time only leaves the sheet when it is over, and its event always stays. A sheet that starts tomorrow or next week loses times before they take place. The service can then take the next time of a recurring event for a row that moved, and the earlier event is missing in the calendar.
 
 ### Required Files
 
@@ -233,6 +260,7 @@ gcloud run deploy calendar-sync \
   --region $REGION \
   --memory 512Mi \
   --timeout 60 \
+  --max-instances 1 \
   --allow-unauthenticated \
   --service-account calendar-sync-sa@$PROJECT_ID.iam.gserviceaccount.com \
   --set-env-vars "SHEET_ID=$SHEET_ID,CALENDAR_ID=$CALENDAR_ID,BUCKET_NAME=$PROJECT_ID-calendar-sync"
@@ -250,10 +278,13 @@ $CALENDAR_ID = "primary"
 gcloud run deploy calendar-sync `
   --source . `
   --region us-central1 `
+  --max-instances 1 `
   --allow-unauthenticated `
   --service-account calendar-sync-sa@$PROJECT_ID.iam.gserviceaccount.com `
   --set-env-vars "SHEET_ID=$SHEET_ID,CALENDAR_ID=$CALENDAR_ID,BUCKET_NAME=$PROJECT_ID-calendar-sync"
 ```
+
+Keep `--max-instances 1`. Requests wait for each other inside one instance, but two instances could sync at the same moment and create events twice.
 
 ### Setup Automatic Sync
 
@@ -276,6 +307,8 @@ gcloud scheduler jobs create http calendar-sync-schedule \
 - `0 * * * *` - Every hour
 - `0 */6 * * *` - Every 6 hours
 - `0 9 * * *` - Daily at 9 AM
+
+The longer the interval, the more events begin before the service sees that they moved to another day. Then the earlier event stays.
 
 ## Usage
 
@@ -318,7 +351,7 @@ Invoke-RestMethod -Method POST -Uri "https://YOUR_SERVICE_URL/delete-range" `
 
 #### Reset All Data
 ```bash
-# Clear all sync data
+# Clear all sync data. The next sync finds the events in the calendar again, by name and start time
 curl -X POST https://YOUR_SERVICE_URL/reset
 
 # Force reset (drops tables)
@@ -329,7 +362,7 @@ curl -X POST https://YOUR_SERVICE_URL/reset \
 
 #### Verify Sync Status
 ```bash
-# Check which events are in calendar
+# Check which events are in calendar. A sync waits until this is done
 curl https://YOUR_SERVICE_URL/verify
 ```
 
@@ -356,6 +389,7 @@ curl https://YOUR_SERVICE_URL/verify
   "status": "success",
   "created": 45,
   "updated": 12,
+  "moved": 3,
   "skipped": 136,
   "errors": 0,
   "total_processed": 193,
@@ -365,6 +399,8 @@ curl https://YOUR_SERVICE_URL/verify
   "trigger_source": "manual"
 }
 ```
+
+`moved` counts the updated events that got another start time.
 
 **Statistics:**
 ```json
@@ -419,6 +455,7 @@ gcloud run services logs read calendar-sync --region us-central1 --limit 50
 # - Python syntax errors in main.py
 # - Missing dependencies in requirements.txt
 # - Import errors
+# - "busy": another request was still running after 50 seconds. The next scheduled sync tries again
 ```
 
 #### 2. No Events Syncing
@@ -428,14 +465,14 @@ gcloud run services logs read calendar-sync --region us-central1 --limit 50
 # 2. Check Calendar is shared with service account
 # 3. Check Sheet has correct column headers
 # 4. Check Sheet tab name is "main_import"
+# 5. Check the service account has access to the storage bucket (Installation, step 4)
 ```
 
 #### 3. Duplicate Events
-```bash
-# Reset and resync
-curl -X POST https://YOUR_SERVICE_URL/reset
-curl -X POST https://YOUR_SERVICE_URL/sync
-```
+
+Up to version 4.0, a new start time left the earlier event in the calendar, and `/reset` followed by `/sync` copied every event. Version 4.1 no longer does that, but it leaves the extra events that are already there. Delete them in the calendar.
+
+A new extra event usually comes from a change that was [not clear](#how-a-row-keeps-its-event), from a row that got another day after its event had begun, or from a row that was removed. Delete the one you don't need in the calendar.
 
 #### 4. Events Not Appearing in Calendar
 ```bash
@@ -481,12 +518,12 @@ gcloud run services logs tail calendar-sync --region us-central1
 ```
 
 ### Common Log Patterns
-- `Creating new event:` - New event being added
+- `Created:` - New event added
 - `Updated:` - Existing event updated
-- `Skipped unchanged:` - No changes detected
+- `Moved:` - Existing event updated because its row got another start time
 - `Linked to existing:` - Found matching event in calendar
 - `Failed to sync row` - Error with specific event
-- `Event not in calendar, will recreate` - Event was deleted from calendar
+- `not in calendar` - Event was deleted from calendar. It is created again
 
 ## Cost Analysis
 
@@ -514,7 +551,8 @@ gcloud run services logs tail calendar-sync --region us-central1
 
 ```
 calendar-sync/
-├── main.py                 # Main application (v4.0)
+├── main.py                 # Main application (v4.1)
+├── test_main.py            # Tests, not deployed
 ├── requirements.txt        # Python dependencies
 ├── Dockerfile             # Container configuration
 ├── .gcloudignore         # Deployment exclusions
@@ -554,7 +592,18 @@ https://console.cloud.google.com/run/detail/us-central1/calendar-sync/metrics
 
 ## Version History
 
-- **v4.0** (Current) - Duplicate handling for recurring events
+- **v4.1** (Current) - One event per row
+  - A new start time moves the event instead of adding a second one
+  - A place, guests or reminders that were added in the calendar stay when the service changes the event
+  - An event that is deleted in the calendar comes back once. Version 4.0 added one more copy at every sync
+  - `/reset` followed by `/sync` finds the existing events again, and `/reset` also works without a body
+  - When Google is busy or an answer gets lost, no event is created twice
+  - When the database can't be read or saved, the sync answers with an error. Version 4.0 went on without it
+  - Requests wait for each other, and the deploy scripts allow only one instance, so two syncs never run at the same moment
+  - `quick-deploy.sh` deploys the `main.py` in the folder. Before, it replaced the file with a placeholder
+  - To update, give the service account access to the storage bucket if it has none ([step 4](#4-create-storage-bucket)), and deploy again with `--max-instances 1`. The first sync only learns which rows are in the sheet: a start time that changed since the last sync still makes a second event. From then on, events move
+
+- **v4.0** - Duplicate handling for recurring events
   - Content-based deduplication
   - Validation tracking
   - Bulk operations
@@ -570,9 +619,10 @@ This project is open source under the MIT License. Contributions are welcome!
 
 1. Fork the repository
 2. Create your feature branch
-3. Commit your changes
-4. Push to the branch
-5. Create a Pull Request
+3. Run the tests with `python -m unittest`. They need the packages in `requirements.txt` (and `tzdata` on Windows), but no Google account
+4. Commit your changes
+5. Push to the branch
+6. Create a Pull Request
 
 ## License
 
